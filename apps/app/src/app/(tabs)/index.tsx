@@ -1,55 +1,46 @@
 import { Ionicons } from "@expo/vector-icons";
-import { router, useLocalSearchParams } from "expo-router";
+import { router } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { ChatSheet } from "../../components/ChatSheet";
 import { NowCard } from "../../components/NowCard";
 import { TaskItem } from "../../components/TaskItem";
 import { ActionSheet, Button, Card, Chip, Empty, Screen, SectionHeader, Toast, type SheetAction } from "../../components/ui";
 import { patch, post } from "../../lib/api";
+import { askDuet } from "../../lib/duet";
 import { fmtMins, greeting } from "../../lib/format";
 import { act, useApi } from "../../lib/hooks";
 import { success } from "../../lib/haptics";
 import { radius, space, useTheme } from "../../lib/theme";
-import type { Conflict, DayMode, TodayItem, TodayList } from "../../lib/types";
+import type { TodayItem, TodayList } from "../../lib/types";
 
-type Today = TodayList & { conflicts: Conflict[]; freshStart?: { message: string } };
-
-const MODES: { mode: DayMode; label: string; icon: "sunny-outline" | "battery-half-outline" | "medkit-outline" | "flash-outline" | "happy-outline" }[] = [
-  { mode: "normal", label: "Normal", icon: "sunny-outline" },
-  { mode: "low-energy", label: "Low energy", icon: "battery-half-outline" },
-  { mode: "busy", label: "Slammed", icon: "flash-outline" },
-  { mode: "sick", label: "Sick", icon: "medkit-outline" },
-  { mode: "free", label: "Free day", icon: "happy-outline" },
+/** Quick things to tell Duet about your day — it re-plans and Life updates. */
+const TELL: { label: string; icon: "battery-half-outline" | "medkit-outline" | "flash-outline" | "happy-outline" | "refresh-outline"; text: string }[] = [
+  { label: "Low energy", icon: "battery-half-outline", text: "I'm low on energy today — re-plan my day lighter." },
+  { label: "Slammed", icon: "flash-outline", text: "Today got unexpectedly busy — keep only what really matters and move the rest." },
+  { label: "Sick", icon: "medkit-outline", text: "I'm sick today — keep only true musts and tell me what moved." },
+  { label: "Free day", icon: "happy-outline", text: "I've got a free day — plan a fuller day around my projects." },
+  { label: "Plans changed", icon: "refresh-outline", text: "My plans changed: " },
 ];
 
 export default function TodayScreen() {
   const t = useTheme();
-  const { data, error, reload } = useApi<Today>("/api/today", { refreshMs: 60_000 });
-  const { data: plan } = useApi<{ days: { date: string; mode: DayMode }[] }>("/api/plan");
-  const { data: ob } = useApi<{ banner: "setup" | "retune" | null }>("/api/onboarding");
+  const { data, error, reload } = useApi<TodayList>("/api/today", { refreshMs: 60_000 });
   const [menu, setMenu] = useState<TodayItem | null>(null);
   const [toast, setToast] = useState<{ text: string; undo?: () => void } | null>(null);
   const [reorder, setReorder] = useState(false);
   const [order, setOrder] = useState<string[] | null>(null);
-  const [prefill, setPrefill] = useState<string | undefined>();
-  const params = useLocalSearchParams<{ checkin?: string; action?: string }>();
-
-  // Notification actions open the app with ?checkin=<block>&action=<response>.
-  useEffect(() => {
-    if (params.checkin && params.action) {
-      act(() => post(`/api/checkins/${params.checkin}`, { response: params.action })).then(() => flash("Got it — plan updated"));
-      router.setParams({ checkin: undefined, action: undefined });
-    }
-  }, [params.checkin, params.action]);
 
   useEffect(() => {
     if (!toast) return;
     const id = setTimeout(() => setToast(null), 4500);
     return () => clearTimeout(id);
   }, [toast]);
-
   const flash = (text: string, undo?: () => void) => setToast({ text, undo });
+
+  const tellDuet = async (text: string) => {
+    const r = await askDuet(text);
+    flash(r.copied ? "Message copied — paste it in Duet" : "Opening Duet…");
+  };
 
   const done = useCallback(async (i: TodayItem) => {
     if (!i.taskId) return;
@@ -64,35 +55,14 @@ export default function TodayScreen() {
     flash(until === "tomorrow" ? "Moved to tomorrow" : "Moved to next week", () => act(() => patch(`/api/tasks/${i.taskId}`, { deferredUntil: null })));
   }, []);
 
-  const breakdown = async (i: TodayItem, stuck: boolean) => {
-    flash(stuck ? "Finding an easy first step…" : "Breaking it down…");
-    const r = await act(() => post<{ reply: string }>(`/api/tasks/${i.taskId}/breakdown`, { stuck }));
-    flash(r.reply);
-  };
-
   const progress = async (i: TodayItem, body: { minutesSpent: number; fractionDone?: number }) => {
     await act(() => post(`/api/tasks/${i.taskId}/progress`, body));
-    flash("Progress saved — re-planned the rest");
-  };
-
-  const setMode = async (mode: DayMode) => {
-    await act(() => post("/api/daymode", { mode }));
-    flash(mode === "normal" ? "Back to a normal day" : mode === "sick" ? "Rest up — only true musts stay. Everything else moved." : "Re-planned for how today's going");
-  };
-
-  const checkin = async (response: "on-it" | "done") => {
-    const n = data?.now;
-    if (!n) return;
-    if (n.blockId) await act(() => post(`/api/checkins/${n.blockId}`, { response }));
-    else if (response === "done" && n.taskId) await done(n);
-    else if (n.taskId) await act(() => patch(`/api/tasks/${n.taskId}`, { status: "doing" }));
-    if (response === "on-it") flash("Nice. I'll keep the rest of the day flowing around it.");
+    flash("Progress saved");
   };
 
   const should = useMemo(() => {
     const list = data?.should ?? [];
-    if (!order) return list;
-    return [...list].sort((a, b) => order.indexOf(a.taskId!) - order.indexOf(b.taskId!));
+    return order ? [...list].sort((a, b) => order.indexOf(a.taskId!) - order.indexOf(b.taskId!)) : list;
   }, [data?.should, order]);
 
   const move = (idx: number, dir: -1 | 1) => {
@@ -102,17 +72,16 @@ export default function TodayScreen() {
     [ids[idx], ids[j]] = [ids[j], ids[idx]];
     setOrder(ids);
   };
-
   const saveOrder = async () => {
     if (order) await act(() => post("/api/tasks/reorder", { ids: order }));
     setOrder(null);
     setReorder(false);
-    flash("Order saved — your calendar follows");
+    flash("Order saved — Duet will follow it");
   };
 
   const actions = (i: TodayItem): SheetAction[] =>
     i.kind !== "task"
-      ? [{ label: "Tell Life about this", icon: "chatbubble-outline", onPress: () => setPrefill(`About "${i.title}": `) }]
+      ? [{ label: "Tell Duet about this", icon: "chatbubble-outline", onPress: () => tellDuet(`About "${i.title}": `) }]
       : [
           { label: "Details & steps", icon: "document-text-outline", onPress: () => router.push(`/task/${i.taskId}`) },
           { label: "Done", icon: "checkmark-circle-outline", onPress: () => done(i) },
@@ -120,17 +89,13 @@ export default function TodayScreen() {
           { label: "Did 30 minutes", icon: "time-outline", onPress: () => progress(i, { minutesSpent: 30 }) },
           { label: "Not today", icon: "arrow-forward-circle-outline", onPress: () => defer(i, "tomorrow") },
           { label: "Next week", icon: "calendar-outline", onPress: () => defer(i, "next-week") },
-          { label: "Too big — break it down", icon: "git-branch-outline", onPress: () => breakdown(i, false) },
-          { label: "I'm stuck starting", icon: "help-buoy-outline", onPress: () => breakdown(i, true) },
+          { label: "Too big — ask Duet to break it down", icon: "git-branch-outline", onPress: () => tellDuet(`Break down "${i.title}" into smaller steps in Life.`) },
+          { label: "I'm stuck starting", icon: "help-buoy-outline", onPress: () => tellDuet(`I'm stuck starting "${i.title}" — give me a 10-minute first step in Life.`) },
           { label: "Must do today", icon: "flag-outline", onPress: () => act(() => patch(`/api/tasks/${i.taskId}`, { mustToday: data?.date })).then(() => flash("Marked as a must today")) },
-          { label: "Change something…", icon: "create-outline", onPress: () => setPrefill(`For "${i.title}": `) },
           { label: "Drop it", icon: "trash-outline", destructive: true, onPress: () => act(() => patch(`/api/tasks/${i.taskId}`, { status: "dropped" })).then(() => flash("Dropped", () => act(() => patch(`/api/tasks/${i.taskId}`, { status: "todo" })))) },
         ];
 
-  const todayMode = plan?.days?.[0]?.mode ?? "normal";
   const dateLabel = new Date().toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
-  const evening = new Date().getHours() >= 18;
-  const dow = new Date().getDay();
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
@@ -151,8 +116,8 @@ export default function TodayScreen() {
         </View>
 
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginHorizontal: -space.lg, marginBottom: space.lg }} contentContainerStyle={{ gap: 6, paddingHorizontal: space.lg }}>
-          {MODES.map((m) => (
-            <Chip key={m.mode} label={m.label} icon={m.icon} active={todayMode === m.mode} onPress={() => setMode(m.mode)} />
+          {TELL.map((m) => (
+            <Chip key={m.label} label={m.label} icon={m.icon} onPress={() => tellDuet(m.text)} />
           ))}
         </ScrollView>
 
@@ -163,55 +128,34 @@ export default function TodayScreen() {
           </Card>
         ) : null}
 
-        {ob?.banner ? (
-          <Card style={{ backgroundColor: t.accentSoft, borderColor: t.accentSoft, marginBottom: space.md }}>
-            <Text style={{ color: t.text, fontWeight: "600" }}>
-              {ob.banner === "setup" ? "Set up Life (about 5 minutes)" : "2-minute re-tune: has anything changed?"}
-            </Text>
-            <Text style={{ color: t.sub, marginTop: 2 }}>
-              {ob.banner === "setup" ? "Connect your stuff, check what I noticed, and tell me about your projects." : "New roster pattern, new projects, different hours? Let's keep the plan honest."}
-            </Text>
-            <View style={{ marginTop: space.md, flexDirection: "row", gap: 8 }}>
-              <Button label={ob.banner === "setup" ? "Start" : "Re-tune"} icon="sparkles-outline" small onPress={() => router.push("/onboarding")} />
-              {ob.banner === "retune" ? <Button label="Not now" small kind="ghost" onPress={() => act(() => post("/api/onboarding/retune/dismiss"))} /> : null}
-            </View>
-          </Card>
+        {data?.note ? (
+          <View style={{ flexDirection: "row", gap: 8, marginBottom: space.md }}>
+            <Ionicons name="sparkles" size={16} color={t.accent} style={{ marginTop: 2 }} />
+            <Text style={{ color: t.sub, flex: 1, fontSize: 15, lineHeight: 21 }}>{data.note}</Text>
+          </View>
         ) : null}
 
-        {data?.freshStart ? (
+        {data && !data.planned ? (
           <Card style={{ backgroundColor: t.accentSoft, borderColor: t.accentSoft, marginBottom: space.md }}>
-            <Text style={{ color: t.text, fontWeight: "600" }}>{data.freshStart.message}</Text>
+            <Text style={{ color: t.text, fontWeight: "600" }}>Duet hasn't planned today yet</Text>
+            <Text style={{ color: t.sub, marginTop: 2 }}>Showing what's due soon. Your morning routine plans the day, or ask now.</Text>
             <View style={{ marginTop: space.md, flexDirection: "row" }}>
-              <Button label="Fresh start review" icon="refresh" small onPress={() => router.push("/review")} />
+              <Button label="Ask Duet to plan my day" icon="sparkles-outline" small onPress={() => tellDuet("Plan my day with Life now.")} />
             </View>
           </Card>
         ) : null}
-
-        {(data?.conflicts ?? []).slice(0, 2).map((c, idx) => (
-          <Card key={idx} style={{ backgroundColor: t.warnSoft, borderColor: t.warnSoft, marginBottom: space.md }}>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <Ionicons name="alert-circle" size={18} color={t.warn} />
-              <Text style={{ color: t.text, fontWeight: "600", flex: 1 }}>{c.message}</Text>
-            </View>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: space.md }}>
-              {c.options.map((o) => (
-                <Chip key={o} label={o} tone="warn" onPress={() => setPrefill(`About "${c.message}" — let's do this: ${o}`)} />
-              ))}
-            </View>
-          </Card>
-        ))}
 
         {data?.now ? (
           <NowCard
             item={data.now}
-            onStart={() => checkin("on-it")}
-            onDone={() => checkin("done")}
-            onNotNow={() => (data.now?.blockId ? act(() => post(`/api/checkins/${data.now!.blockId}`, { response: "snooze" })).then(() => flash("Pushed back 30 min")) : defer(data.now!))}
-            onStuck={() => breakdown(data.now!, true)}
+            onStart={() => (data.now?.taskId ? act(() => patch(`/api/tasks/${data.now!.taskId}`, { status: "doing" })).then(() => flash("Nice. Go.")) : undefined)}
+            onDone={() => done(data.now!)}
+            onNotNow={() => defer(data.now!)}
+            onStuck={() => tellDuet(`I'm stuck starting "${data.now!.title}" — give me a 10-minute first step in Life.`)}
           />
         ) : data ? (
           <Card>
-            <Empty icon="leaf-outline" text="Nothing scheduled right now. Pick something from below, or tell Life what's on your mind." />
+            <Empty icon="leaf-outline" text="Nothing scheduled right now. Pick something below." />
           </Card>
         ) : null}
 
@@ -227,7 +171,7 @@ export default function TodayScreen() {
         <SectionHeader
           title="Should do"
           count={should.length}
-          hint="Planned into your day"
+          hint={data?.planned ? "Planned by Duet" : "Due soon"}
           right={
             should.length > 1 ? (
               reorder ? (
@@ -241,11 +185,9 @@ export default function TodayScreen() {
           }
         />
         {should.length ? (
-          should.map((i, idx) => (
-            <TaskItem key={i.key} item={i} reorder={reorder} onMove={(d) => move(idx, d)} onDone={() => done(i)} onDefer={() => defer(i)} onMenu={() => setMenu(i)} />
-          ))
+          should.map((i, idx) => <TaskItem key={i.key} item={i} reorder={reorder} onMove={(d) => move(idx, d)} onDone={() => done(i)} onDefer={() => defer(i)} onMenu={() => setMenu(i)} />)
         ) : (
-          <Empty icon="sparkles-outline" text={data ? "No planned work blocks today." : "Loading…"} />
+          <Empty icon="sparkles-outline" text={data ? "Nothing else planned today." : "Loading…"} />
         )}
 
         {data?.could.length ? (
@@ -259,8 +201,10 @@ export default function TodayScreen() {
 
         {data?.tentative.length ? (
           <>
-            <SectionHeader title="Up in the air" count={data.tentative.length} hint="Not confirmed — I've left room" />
-            {data.tentative.map((i) => (i.kind === "question" ? <QuestionCard key={i.key} item={i} onAnswered={(r) => flash(r)} /> : <TaskItem key={i.key} item={i} onMenu={() => setMenu(i)} />))}
+            <SectionHeader title="Up in the air" count={data.tentative.length} hint="Duet needs your answer" />
+            {data.tentative.map((i) => (
+              <QuestionCard key={i.key} item={i} onAnswered={() => flash("Thanks — Duet will pick that up")} />
+            ))}
           </>
         ) : null}
 
@@ -273,30 +217,74 @@ export default function TodayScreen() {
           </>
         ) : null}
 
-        <View style={{ flexDirection: "row", gap: 8, marginTop: space.xl, flexWrap: "wrap" }}>
-          {evening ? <Button label="Close out today" icon="moon-outline" kind="secondary" onPress={() => router.push("/closeout")} /> : null}
-          {dow === 0 || dow === 1 || dow === 6 ? <Button label="Weekly admin hour" icon="clipboard-outline" kind="secondary" onPress={() => router.push("/review")} /> : null}
-          <Button label="Refresh" icon="refresh" kind="ghost" onPress={() => act(() => post("/api/replan")).then(reload)} />
+        <View style={{ flexDirection: "row", gap: 8, marginTop: space.xl }}>
+          <Button label="Refresh" icon="refresh" kind="ghost" onPress={reload} />
         </View>
       </Screen>
 
-      <ChatSheet prefill={prefill} onPrefillUsed={() => setPrefill(undefined)} />
+      <AskDuetBar onSent={(copied) => flash(copied ? "Message copied — paste it in Duet" : "Opening Duet…")} />
       <Toast text={toast?.text} onUndo={toast?.undo} onHide={() => setToast(null)} />
       <ActionSheet visible={!!menu} title={menu?.title} actions={menu ? actions(menu) : []} onClose={() => setMenu(null)} />
     </View>
   );
 }
 
-function QuestionCard({ item, onAnswered }: { item: TodayItem; onAnswered: (reply: string) => void }) {
+/** Bottom bar: type to Duet. Life has no AI of its own — Duet does the thinking and updates Life. */
+function AskDuetBar({ onSent }: { onSent: (copied: boolean) => void }) {
+  const t = useTheme();
+  const [text, setText] = useState("");
+  const send = async () => {
+    const r = await askDuet(text.trim() || undefined);
+    setText("");
+    onSent(r.copied);
+  };
+  return (
+    <View style={{ position: "absolute", left: 0, right: 0, bottom: 0 }} pointerEvents="box-none">
+      <View
+        style={{
+          backgroundColor: t.card,
+          borderTopLeftRadius: radius.lg,
+          borderTopRightRadius: radius.lg,
+          borderWidth: 1,
+          borderColor: t.line,
+          padding: space.md,
+          flexDirection: "row",
+          gap: 8,
+          alignItems: "center",
+          maxWidth: 720,
+          width: "100%",
+          alignSelf: "center",
+        }}
+      >
+        <TextInput
+          value={text}
+          onChangeText={setText}
+          onSubmitEditing={send}
+          placeholder="Tell Duet anything…"
+          placeholderTextColor={t.faint}
+          returnKeyType="send"
+          style={{ flex: 1, backgroundColor: t.cardAlt, borderRadius: radius.pill, paddingHorizontal: 16, paddingVertical: 11, fontSize: 16, color: t.text }}
+        />
+        <Pressable
+          onPress={send}
+          accessibilityLabel="Ask Duet"
+          style={{ height: 40, paddingHorizontal: 14, borderRadius: 20, backgroundColor: t.accent, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 6 }}
+        >
+          <Ionicons name="sparkles" size={16} color="#fff" />
+          <Text style={{ color: "#fff", fontWeight: "700" }}>Duet</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+function QuestionCard({ item, onAnswered }: { item: TodayItem; onAnswered: () => void }) {
   const t = useTheme();
   const [answer, setAnswer] = useState("");
-  const [busy, setBusy] = useState(false);
   const submit = async () => {
     if (!answer.trim()) return;
-    setBusy(true);
-    const r = await act(() => post<{ reply?: string }>(`/api/questions/${item.questionId}/answer`, { answer }));
-    setBusy(false);
-    onAnswered(r.reply ?? "Thanks — updated");
+    await act(() => post(`/api/questions/${item.questionId}/answer`, { answer }));
+    onAnswered();
   };
   return (
     <View style={{ backgroundColor: t.card, borderRadius: radius.md, borderWidth: 1, borderColor: t.line, padding: space.md + 2, marginBottom: 8 }}>
@@ -316,7 +304,7 @@ function QuestionCard({ item, onAnswered }: { item: TodayItem; onAnswered: (repl
           onSubmitEditing={submit}
           style={{ flex: 1, backgroundColor: t.cardAlt, borderRadius: radius.sm, paddingHorizontal: 12, paddingVertical: 8, color: t.text, fontSize: 15 }}
         />
-        <Button label="Save" small onPress={submit} loading={busy} />
+        <Button label="Save" small onPress={submit} />
         <Button label="Skip" small kind="ghost" onPress={() => act(() => post(`/api/questions/${item.questionId}/dismiss`))} />
       </View>
     </View>

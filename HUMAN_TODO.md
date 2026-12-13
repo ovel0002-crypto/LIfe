@@ -1,56 +1,40 @@
-# Your to-dos (to keep development moving)
+# Your to-dos
 
-Only you can do these. I'll tick them off as we go.
+Life now runs on **Claude Duet**. These are the steps only you can do, in order. I'll walk you
+through any of them.
 
-**Never paste passwords, tokens, cookies or secret links into the chat.** Upload redacted files
-instead: blur names and personal details (dates and times are fine). If I need a real key for
-testing, I'll ask through the environment's secure credential form.
+**Never paste passwords or tokens into a chat.** Put the Life token only in the Life app, the
+server's `.env`, and Claude's connector "Request headers" field.
 
-## Now
+## 1. Deploy Life (≈20 min, needed so Duet can reach it)
+- [ ] Get a small **Melbourne VPS**. BinaryLane, 1–2 GB, is plenty now: no AI or browser runs on it. Get a domain or subdomain too, and point its DNS A record at the VPS.
+- [ ] Copy `.env.example` to `infra/.env`. Fill in `LIFE_DOMAIN`, `LIFE_PUBLIC_URL`, and a long random `LIFE_API_TOKEN`.
+- [ ] Run `cd infra && docker compose up -d --build`. Check that `https://<your domain>` opens.
 
-- [ ] **1. Humanforce pages** (5 min)
-  Screenshots with names blurred of:
-  - the **login page** at lunapark.humanforce.com
-  - the **/Roster page**, showing where the **download** button is
+## 2. Phone (2 min)
+- [ ] In Safari, open your Life address, then **Share → Add to Home Screen**. Open Life from the home screen and paste the token in Settings → Server.
 
-  This lets me tune the auto-login to the real pages; it's built and tested against a lookalike.
-  Don't send the password. You'll type it into Life's Settings once it's deployed.
+## 3. Connect Claude (10 min)
+- [ ] claude.ai → **Customize → Connectors**: connect **Gmail** (personal), **Gmail** (Monash), **Google Calendar** and **Notion**. Share your team's action-items board with the Notion connector.
+- [ ] **Add custom connector**, using the URL from Life → Settings, plus a request header `Authorization: Bearer <your LIFE_API_TOKEN>`.
 
-- [ ] **2. Moodle** (5 min)
-  - A blurred screenshot of Moodle → **Calendar → Upcoming events**, and one of an assignment's page.
-  - Does Moodle stay logged in, in your Chrome, across days? (yes / no / asks every time)
+## 4. Set up Duet (10 min)
+- [ ] Paste `duet/rules.md` into Duet → **Settings → Rules**.
+- [ ] Optional: run `node duet/build-plugin.mjs` and upload `duet/dist/life-plugin.zip` in Customize → Plugins.
+- [ ] Send each routine in `duet/routines.md` to Duet: daily plan, Moodle, roster, Instagram, close-out, weekly admin hour.
+- [ ] Send `duet/onboarding.md` and do the setup conversation.
+- [ ] When Duet asks, sign in inside its browser to Humanforce, Moodle (Okta) and Instagram, using its secure sign-in form.
+- [ ] Check that after the first daily plan, the Life app's Today shows the same list as Duet's brief.
 
-- [ ] **3. Notion** (10 min)
-  - Create an internal integration at notion.so/my-integrations.
-  - On your team board: **••• → Connections →** add the integration.
-  - Tell me the database's name, and what the column with "Executive Admin / Injection Moulder /
-    Marketing" is called.
-  - I'll then ask for the token through the **secure credential form**, so I can test against your
-    real board.
+## 5. Timetable (2 min)
+- [ ] If Allocate+ has **"subscribe to your timetable"**, add that link in Google Calendar → **Other calendars → From URL**. Duet then sees your classes.
 
-- [ ] **4. Tamarin** (5 min + your admins)
-  - Are you a Tamarin admin? If not, who is?
-  - The change for Tamarin is ready on a local branch, `feat/webhook-mention-filter`. It adds an
-    optional "Only messages about" user filter, so only messages that concern you leave the server.
-    Its tests pass and nothing else changes. **OK for me to push it and open a PR on
-    `monashautomation/discordbot` for your team to review?**
-  - Which channels carry action items?
-
-- [ ] **5. Monash timetable** (2 min)
-  Check the bottom of the Allocate+ home page for **"subscribe to your timetable"**, or my.monash →
-  *Monash calendar feeds*, and tell me if it's there. Don't send the link; it can contain a private
-  token.
-
-- [ ] **6. Server** (20 min, when you're ready to use it daily)
-  - Sign up for **BinaryLane** (Melbourne, 4 GB) or one of the alternatives in the README.
-  - Get a domain or subdomain.
-  - I'll walk you through deploying. Onboarding runs then.
+## 6. Tamarin (team Discord)
+- [ ] Tell me: are you a Tamarin admin, or who is? **OK for me to open the PR** on `monashautomation/discordbot`? It's ready on the local branch `feat/webhook-mention-filter`: an optional "only messages about these users" filter, with tests passing.
+- [ ] Your admin adds an **Outgoing webhook** in Tamarin's dashboard: URL `https://<your domain>/api/hooks/tamarin`, a secret, your action-item channels, events `message` and `message_edit`. Put the same secret in `TAMARIN_WEBHOOK_SECRET` on the server.
+- [ ] In Life → Settings → Team Discord: your Discord user ID and the names people call you.
 
 ## Done
-- [x] Humanforce link and roster sample: your `.ics` is now a test case, with times fixed to Melbourne time
-- [x] Claude in Chrome available and DM screenshot: Instagram prompt tuned to your inbox
-- [x] Notion: you can create integrations, and the board layout is understood (Cancelled, team tags, overdue items)
-- [x] Monash Google allows outside apps
-- [x] Example emails: Afterpay, AGL and VicRoads are now live test cases (all pass)
-- [x] Engine: Pro plan, via `claude -p`
-- [x] Your context: becomes the onboarding flow, which is built
+- [x] Roster sample, example emails, Instagram inbox and Notion board layout: all built into the Duet playbook
+- [x] Engine: your Claude plan, via Duet
+- [x] Duet allows custom connectors (you checked)

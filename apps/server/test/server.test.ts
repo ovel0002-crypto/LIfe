@@ -1,184 +1,178 @@
-import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { createHmac } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { DateTime } from "luxon";
 import { buildApp, createServices, type Services } from "../src/app";
-import { prefilter } from "../src/agent/triage";
-import { runTool, toolsFor, type ToolContext } from "../src/agent/tools";
-import { isRelevant } from "../src/connectors/discord";
-import { moodleTaskFrom, occurrences, syncFeed, type Feed } from "../src/connectors/ical";
-import { defaultNotionConfig, pageToTask, syncNotion, type NotionConfig } from "../src/connectors/notion";
-import { costOf } from "../src/llm/provider";
+import { relevance } from "../src/connectors/tamarin";
+import { config } from "../src/config";
 import { openDb } from "../src/db";
-
-const fixture = (n: string) => readFileSync(new URL(`./fixtures/${n}`, import.meta.url), "utf8");
 
 let s: Services;
 let app: FastifyInstance;
+let base: string;
+const TZ = "Australia/Melbourne";
+const auth = { authorization: "Bearer test-token" };
 
-beforeEach(async () => {
-  const db = await openDb({ memory: true });
-  s = createServices(db);
-  await s.store.setPrefs({ timezone: "Australia/Melbourne" }, { actor: "system" });
+beforeAll(async () => {
+  (config as { apiToken?: string }).apiToken = "test-token";
+  (config as { tamarinSecret?: string }).tamarinSecret = "whsec";
+  s = createServices(await openDb({ memory: true }));
+  await s.store.setProfile({ timezone: TZ, discord: { userId: "42", names: ["oscar"], channels: [] } }, { actor: "system" });
   app = await buildApp(s);
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+});
+afterAll(async () => {
+  await app.close();
+  (config as { apiToken?: string }).apiToken = undefined;
 });
 
-function ctx(): ToolContext {
-  return { store: s.store, planner: s.planner, memory: s.memory, batchId: "b1", actor: "assistant", propose: false, source: "chat", mutated: false };
+async function duet(url = `${base}/mcp`, headers: Record<string, string> = auth) {
+  const client = new Client({ name: "claude-duet-test", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
+  return client;
 }
+const json = (r: unknown) => JSON.parse((r as { content: { text: string }[] }).content[0].text);
 
-describe("iCal import", () => {
-  it("turns Moodle deadlines into uni tasks and ignores 'opens' events", async () => {
-    const feed: Feed = { id: "f1", name: "Moodle", url: "x", kind: "moodle", lock: "soft" };
-    const r = await syncFeed(s.store, feed, { text: fixture("moodle.ics"), now: new Date("2026-11-21T00:00:00Z") });
-    expect(r.created).toBe(2);
-    const tasks = await s.store.list("task");
-    expect(tasks.map((t) => t.title).sort()).toEqual(["Do Week 12 Quiz", "Finish FIT2004 Assignment 2"]);
-    expect(tasks.every((t) => t.area === "uni" && t.source === "moodle" && t.due)).toBe(true);
-    // Idempotent: re-sync creates nothing new.
-    const again = await syncFeed(s.store, feed, { text: fixture("moodle.ics"), now: new Date("2026-11-21T00:00:00Z") });
-    expect(again.created).toBe(0);
+describe("Life connector for Claude Duet", () => {
+  it("rejects calls without the token", async () => {
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(401);
   });
 
-  it("expands recurring timetable classes with the feed's lock", async () => {
-    const feed: Feed = { id: "f2", name: "Timetable", url: "x", kind: "timetable", lock: "hard" };
-    await syncFeed(s.store, feed, { text: fixture("timetable.ics"), now: new Date("2026-11-21T00:00:00Z") });
-    const events = await s.store.list("event");
-    expect(events.filter((e) => e.title === "FIT2004 Lecture")).toHaveLength(4);
-    expect(events.every((e) => e.lock === "hard")).toBe(true);
-  });
-
-  it("classifies Moodle summaries", () => {
-    const o = occurrences(fixture("moodle.ics"), new Date("2026-11-01"), new Date("2026-12-31"));
-    expect(o).toHaveLength(3);
-    expect(moodleTaskFrom({ ...o[0], summary: "Final exam" })?.title).toMatch(/Revise/);
-  });
-});
-
-describe("Notion & Discord", () => {
-  const cfg: NotionConfig = { ...defaultNotionConfig, databaseId: "db", me: "Oscar" };
-  const page = (id: string, assignee: string, status = "In progress") => ({
-    id,
-    url: `https://notion.so/${id}`,
-    last_edited_time: "2026-11-20T00:00:00Z",
-    properties: {
-      Name: { type: "title", title: [{ plain_text: "Write motor driver test plan" }] },
-      Assignee: { type: "people", people: [{ id: "u1", name: assignee }] },
-      Status: { type: "status", status: { name: status } },
-      Due: { type: "date", date: { start: "2026-11-27" } },
-    },
-  });
-
-  it("imports only action items assigned to you", async () => {
-    await s.store.setKv("notion", cfg);
-    const r = await syncNotion(s.store, [page("p1", "Oscar Smith"), page("p2", "Alex")] as never);
-    expect(r).toMatchObject({ created: 1 });
-    const t = (await s.store.list("task"))[0];
-    expect(t).toMatchObject({ source: "notion", title: "Write motor driver test plan", sourceUrl: "https://notion.so/p1" });
-    // Marked done in Notion → done here.
-    await syncNotion(s.store, [page("p1", "Oscar Smith", "Done")] as never);
-    expect((await s.store.get("task", t.id))!.status).toBe("done");
-  });
-
-  it("maps Notion pages", () => {
-    expect(pageToTask(page("p3", "Alex") as never, cfg).mine).toBe(false);
-  });
-
-  it("filters Discord messages for relevance", () => {
-    const d = { channels: ["c"], myUserId: "me", myNames: ["oscar"], digestMinutes: 30 };
-    expect(isRelevant("lol nice", false, d)).toBe(false);
-    expect(isRelevant("anything", true, d)).toBe(true);
-    expect(isRelevant("Oscar can you push the CAD by Friday", false, d)).toBe(true);
-    expect(isRelevant("team we need someone to book the lab by tomorrow", false, d)).toBe(true);
-  });
-
-  it("prefilters noisy email before any LLM call", () => {
-    expect(prefilter({ title: "50% off everything", body: "unsubscribe here" })).toBe(false);
-    expect(prefilter({ title: "Assignment 2 extension", body: "due date moved; unsubscribe" })).toBe(true);
-  });
-});
-
-describe("tool layer", () => {
-  it("adds a task, breaks it down, and completes the parent when steps are done", async () => {
-    const add = await runTool(toolsFor(), "add_task", { title: "Write lab report", area: "uni", estimateMinutes: 240, due: "2026-11-30T17:00:00+11:00" }, ctx());
-    const { id } = JSON.parse(add.content);
-    const br = await runTool(
-      toolsFor(),
-      "break_down_task",
-      { id, steps: [{ title: "Open the template (10 min starter)", estimateMinutes: 10 }, { title: "Write methods section", estimateMinutes: 60 }] },
-      ctx(),
+  it("exposes the Duet tool set and sends the short rules as server instructions", async () => {
+    const c = await duet();
+    const names = (await c.listTools()).tools.map((t) => t.name).sort();
+    expect(names).toEqual(
+      [
+        "add_project", "add_task", "ack_inbox", "answer_question", "ask_question", "break_down_task", "complete_task", "defer_task",
+        "get_inbox", "get_playbook", "get_profile", "get_today", "list_projects", "list_questions", "list_tasks", "log_progress",
+        "set_today_plan", "undo_last", "update_profile", "update_project", "update_task",
+      ].sort(),
     );
-    const { stepIds } = JSON.parse(br.content);
-    expect(stepIds).toHaveLength(2);
-    for (const sid of stepIds) await runTool(toolsFor(), "complete_task", { id: sid }, ctx());
-    expect((await s.store.get("task", id))!.status).toBe("done");
+    expect(c.getInstructions()).toMatch(/Life is my to-do list/);
+    const pb = await c.callTool({ name: "get_playbook", arguments: {} });
+    expect((pb as { content: { text: string }[] }).content[0].text).toMatch(/# Life playbook for Claude Duet/);
+    await c.close();
   });
 
-  it("rejects invalid tool input without throwing", async () => {
-    const r = await runTool(toolsFor(), "add_task", { title: "x" }, ctx());
-    expect(r.isError).toBe(true);
+  it("works with the secret-path URL form", async () => {
+    const c = await duet(`${base}/mcp/test-token`, {});
+    expect((await c.listTools()).tools.length).toBeGreaterThan(10);
+    await c.close();
   });
 
-  it("proposed changes wait for review and can be accepted", async () => {
-    const c = { ...ctx(), propose: true, batchId: "tri1" };
-    await runTool(toolsFor(), "add_event", { title: "Dinner with Sam", start: "2026-11-28T19:00:00+11:00", certainty: "maybe" }, c);
-    expect(await s.store.list("event")).toHaveLength(0);
-    expect(await s.store.acceptBatch("tri1")).toBe(1);
-    expect((await s.store.list("event"))[0]).toMatchObject({ title: "Dinner with Sam", certainty: "maybe", lock: "soft" });
+  it("Duet plans the day: add tasks → set_today_plan → the app's Today list matches", async () => {
+    const c = await duet();
+    const now = DateTime.now().setZone(TZ);
+    const at = (h: number, m = 0) => now.set({ hour: h, minute: m, second: 0, millisecond: 0 }).toISO()!;
+    const pay = json(await c.callTool({ name: "add_task", arguments: { title: "Pay Afterpay $93.04", area: "admin", estimateMinutes: 10, due: now.endOf("day").toISO(), importance: 4, source: "gmail" } }));
+    const a2 = json(await c.callTool({ name: "add_task", arguments: { title: "Draft A2 intro", area: "uni", estimateMinutes: 90, due: now.plus({ days: 5 }).toISO() } }));
+    const plan = json(
+      await c.callTool({
+        name: "set_today_plan",
+        arguments: {
+          note: "Shift tonight",
+          items: [
+            { kind: "event", title: "Luna Park · Cafe Cook", start: at(23, 0), end: at(23, 59), locked: true },
+            { kind: "task", taskId: a2.id, start: at(9), end: at(10, 30), why: "Starting early" },
+          ],
+        },
+      }),
+    );
+    expect(plan).toMatchObject({ ok: true, items: 2 });
+    const today = await (await fetch(`${base}/api/today`, { headers: auth })).json();
+    expect(today.planned).toBe(true);
+    expect(today.note).toBe("Shift tonight");
+    expect(today.must.map((i: { title: string }) => i.title)).toEqual(expect.arrayContaining(["Pay Afterpay $93.04", "Luna Park · Cafe Cook"]));
+    expect(today.should[0]).toMatchObject({ taskId: a2.id, why: "Starting early" });
+    // Duet sees the same list.
+    const seen = json(await c.callTool({ name: "get_today", arguments: {} }));
+    expect(seen.must.map((i: { id?: string }) => i.id)).toContain(pay.id);
+    await c.close();
+  });
+
+  it("a task item without a taskId is refused, and bad input is a tool error, not a crash", async () => {
+    const c = await duet();
+    expect(json(await c.callTool({ name: "set_today_plan", arguments: { items: [{ kind: "task" }] } }))).toMatchObject({ ok: false });
+    const bad = await c.callTool({ name: "add_task", arguments: { title: "x" } });
+    expect((bad as { isError?: boolean }).isError).toBe(true);
+    await c.close();
+  });
+
+  it("undo_last reverts Duet's last turn; the app's changes stay", async () => {
+    const c = await duet();
+    const t = json(await c.callTool({ name: "add_task", arguments: { title: "Buy socks", area: "admin", estimateMinutes: 10 } }));
+    await fetch(`${base}/api/tasks`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ title: "Call Mum", estimateMinutes: 15 }) });
+    const r = json(await c.callTool({ name: "undo_last", arguments: {} }));
+    expect(r.ok).toBe(true);
+    expect(r.reverted).toBeGreaterThanOrEqual(1);
+    const titles = (await s.store.list("task")).map((x) => x.title);
+    expect(titles).not.toContain("Buy socks");
+    expect(titles).toContain("Call Mum");
+    expect(await s.store.get("task", t.id)).toBeUndefined();
+    await c.close();
+  });
+
+  it("breakdown, progress and completing the last step finishes the parent", async () => {
+    const c = await duet();
+    const p = json(await c.callTool({ name: "add_task", arguments: { title: "Write lab report", area: "uni", estimateMinutes: 240 } }));
+    const { stepIds } = json(await c.callTool({ name: "break_down_task", arguments: { id: p.id, steps: [{ title: "Open the template (10 min starter)", estimateMinutes: 10 }, { title: "Write methods", estimateMinutes: 60 }] } }));
+    expect(json(await c.callTool({ name: "log_progress", arguments: { id: stepIds[1], minutesSpent: 30, fractionDone: 0.5 } }))).toMatchObject({ ok: true });
+    for (const id of stepIds) await c.callTool({ name: "complete_task", arguments: { id } });
+    expect((await s.store.get("task", p.id))!.status).toBe("done");
+    await c.close();
+  });
+
+  it("profile: Duet updates 'about me' and the app can edit it too", async () => {
+    const c = await duet();
+    await c.callTool({ name: "update_profile", arguments: { about: "Works weekends at Luna Park.", bestFocus: "morning", emailImportance: { personal: false } } });
+    const p = await (await fetch(`${base}/api/profile`, { headers: auth })).json();
+    expect(p).toMatchObject({ about: "Works weekends at Luna Park.", emailImportance: { personal: false, payments: true } });
+    expect(json(await c.callTool({ name: "get_profile", arguments: {} })).discord).toBeUndefined();
+    await c.close();
+  });
+
+  it("Settings shows the connector URL to paste into Duet", async () => {
+    const d = await (await fetch(`${base}/api/duet`, { headers: auth })).json();
+    expect(d.connectorUrl).toMatch(/\/mcp$/);
+    expect(d.lastSeen).toBeTruthy();
+    expect(d.tamarin.webhookUrl).toMatch(/\/api\/hooks\/tamarin$/);
   });
 });
 
-describe("HTTP API", () => {
-  it("today → add → done → undo round-trip", async () => {
-    const created = await app.inject({ method: "POST", url: "/api/tasks", payload: { title: "Email tutor about extension", area: "uni", estimateMinutes: 15 } });
-    const task = created.json();
-    let today = (await app.inject({ method: "GET", url: "/api/today" })).json();
-    expect(today.could.map((i: { taskId: string }) => i.taskId)).toContain(task.id);
+describe("Team Discord via Tamarin → Life inbox → Duet", () => {
+  const post = (payload: object, sig?: string) => {
+    const body = JSON.stringify(payload);
+    return fetch(`${base}/api/hooks/tamarin`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-signature": sig ?? `sha256=${createHmac("sha256", "whsec").update(body).digest("hex")}` },
+      body,
+    });
+  };
+  const msg = (content: string, extra: object = {}) => ({ event: "message", message_id: "m", channel_id: "c1", author: { id: "7", username: "alex" }, content, ...extra });
 
-    const done = (await app.inject({ method: "POST", url: `/api/tasks/${task.id}/done`, payload: {} })).json();
-    expect((await s.store.get("task", task.id))!.status).toBe("done");
-    await app.inject({ method: "POST", url: `/api/changes/${done.changeId}/revert` });
-    expect((await s.store.get("task", task.id))!.status).toBe("todo");
-    today = (await app.inject({ method: "GET", url: "/api/today" })).json();
-    expect(today).toHaveProperty("must");
+  it("checks the signature and keeps only messages about you", async () => {
+    expect((await post(msg("hi"), "sha256=deadbeef")).status).toBe(401);
+    expect(await (await post(msg("lol nice"))).json()).toMatchObject({ result: "ignored" });
+    expect(await (await post(msg("<@42> can you finish the conveyor CAD by Friday?"))).json()).toMatchObject({ result: "kept" });
+    expect(await (await post(msg("sounds good", { reference_author_id: "42" }))).json()).toMatchObject({ result: "kept" });
+    const c = await duet();
+    const inbox = json(await c.callTool({ name: "get_inbox", arguments: {} }));
+    expect(inbox.map((i: { text: string }) => i.text)).toContain("@you can you finish the conveyor CAD by Friday?");
+    expect(json(await c.callTool({ name: "ack_inbox", arguments: { ids: inbox.map((i: { id: string }) => i.id), outcome: "added task" } }))).toMatchObject({ handled: inbox.length });
+    expect(json(await c.callTool({ name: "get_inbox", arguments: {} }))).toHaveLength(0);
+    await c.close();
   });
 
-  it("day mode and reorder re-flow the plan", async () => {
-    for (const title of ["A", "B"]) {
-      await app.inject({ method: "POST", url: "/api/tasks", payload: { title, area: "personal", estimateMinutes: 60 } });
-    }
-    const tasks = await s.store.list("task");
-    await app.inject({ method: "POST", url: "/api/tasks/reorder", payload: { ids: [tasks[1].id, tasks[0].id] } });
-    expect((await s.store.get("task", tasks[1].id))!.manualRank).toBe(0);
-    const r = await app.inject({ method: "POST", url: "/api/daymode", payload: { mode: "sick" } });
-    expect(r.statusCode).toBe(200);
-    const plan = (await app.inject({ method: "GET", url: "/api/plan" })).json();
-    expect(plan.days[0].mode).toBe("sick");
-  });
-
-  it("weekly review is a flexible event and its steps are resumable", async () => {
-    await s.review.ensureEvent();
-    const ev = (await s.store.list("event")).find((e) => e.title === "Weekly admin hour");
-    if (ev) expect(ev).toMatchObject({ lock: "flexible", shortVersionMinutes: 15 });
-    await app.inject({ method: "POST", url: "/api/review/step", payload: { step: "screenshots", outcome: "skipped", short: true } });
-    const data = (await app.inject({ method: "GET", url: "/api/review" })).json();
-    expect(data.state.steps.screenshots).toBe("skipped");
-    expect(data.steps).toEqual(["screenshots", "inbox", "commit"]);
-  });
-
-  it("chat explains how to enable AI when no key is set", async () => {
-    const prev = process.env.ANTHROPIC_API_KEY;
-    delete process.env.ANTHROPIC_API_KEY;
-    const r = (await app.inject({ method: "POST", url: "/api/chat", payload: { message: "hi" } })).json();
-    expect(r.reply).toMatch(/ANTHROPIC_API_KEY/);
-    if (prev) process.env.ANTHROPIC_API_KEY = prev;
-  });
-});
-
-describe("cost accounting", () => {
-  it("prices cache reads at a tenth of input", () => {
-    const full = costOf("claude-sonnet-5-5", { input_tokens: 1_000_000, output_tokens: 0 } as never);
-    const cached = costOf("claude-sonnet-5-5", { input_tokens: 0, cache_read_input_tokens: 1_000_000, output_tokens: 0 } as never);
-    expect(full).toBeCloseTo(2);
-    expect(cached).toBeCloseTo(0.2);
+  it("relevance rules", () => {
+    const me = { userId: "42", names: ["oscar"] };
+    const m = (content: string, author = "7") => ({ event: "message", message_id: "", channel_id: "", author: { id: author, username: "x" }, content });
+    expect(relevance(m("Oscar we need the governance docs read"), me)).toEqual({ keep: true, aboutMe: true });
+    expect(relevance(m("team we need someone to book the lab by tomorrow"), me)).toEqual({ keep: true, aboutMe: false });
+    expect(relevance(m("I'll do the wiring tonight", "42"), me)).toEqual({ keep: true, aboutMe: true });
+    expect(relevance(m("gm"), me).keep).toBe(false);
   });
 });

@@ -1,9 +1,9 @@
 /**
- * Core domain model for Life.
+ * Core domain model for Life on Claude Duet.
  *
- * Design rule: change is normal. Almost everything is `flexible` by default,
- * plans can be tentative (`certainty`), progress can be partial, and every
- * mutation is recorded as a revertible `Change`.
+ * Duet is the brain (reads email, plans the calendar, browses, talks to you). Life is the
+ * structured, undoable home for your to-dos, projects and steps that both Duet and the Life app
+ * read and write. Every mutation is a revertible `Change`.
  */
 
 export type ID = string;
@@ -14,52 +14,34 @@ export type ISODate = string;
 
 export type AreaKind = "uni" | "work" | "social" | "personal" | "admin" | "health";
 
-/** hard = never moved by the system; soft = ask before moving; flexible = system may move. */
-export type Lock = "hard" | "soft" | "flexible";
-
-/** How sure we are an event is happening (and when). */
-export type Certainty = "confirmed" | "likely" | "maybe" | "unknown-time";
-
 export type Energy = "low" | "medium" | "high";
-
-export type DayMode = "normal" | "low-energy" | "sick" | "busy" | "free";
 
 export type Source =
   | "you"
-  | "chat"
+  | "duet"
   | "moodle"
-  | "timetable"
   | "gmail"
   | "uni-gmail"
   | "gcal"
   | "notion"
   | "discord"
+  | "instagram"
+  | "humanforce"
   | "screenshot"
-  | "telegram"
-  | "claude"
-  | "browser"
   | "system";
 
 export type TaskStatus = "todo" | "doing" | "waiting" | "done" | "dropped";
-
-export interface Goal {
-  id: ID;
-  title: string;
-  area: AreaKind;
-  /** Relative weight 0..2 (1 = normal). */
-  weight: number;
-  why?: string;
-}
 
 export interface Project {
   id: ID;
   title: string;
   area: AreaKind;
-  goalId?: ID;
-  /** Free-text current stage, e.g. "Stage 2: prototype". */
+  /** Free-text current stage, e.g. "Stage 2: wiring". */
   stage?: string;
   stages?: string[];
   status: "active" | "paused" | "done";
+  /** What "done" looks like. */
+  doneWhen?: string;
   notes?: string;
   source?: Source;
   sourceUrl?: string;
@@ -73,7 +55,7 @@ export interface Task {
   /** Parent task when produced by breakdown. */
   parentId?: ID;
   status: TaskStatus;
-  /** Original estimate in minutes. */
+  /** Estimate in minutes. */
   estimateMinutes: number;
   /** Minutes actually spent so far. */
   actualMinutes?: number;
@@ -82,16 +64,14 @@ export interface Task {
   /** Explicit remaining override (set by re-estimation). */
   remainingMinutes?: number;
   due?: ISODateTime;
-  /** Don't schedule before this. */
-  earliestStart?: ISODateTime;
-  /** "Not today" / push to tomorrow: hidden from planning until then. */
+  /** "Not today" / push to later: hidden from today's list until then. */
   deferredUntil?: ISODateTime;
   energy?: Energy;
   /** 1 (low) .. 5 (critical). Default 3. */
   importance?: number;
-  /** User said this must happen today, regardless of deadline. */
+  /** You said this must happen on this day, regardless of deadline. */
   mustToday?: ISODate;
-  /** Manual ordering hint from drag-to-reorder (lower = earlier). */
+  /** Manual ordering hint from reorder (lower = earlier). */
   manualRank?: number;
   /** Concrete definition of done. */
   doneWhen?: string;
@@ -104,93 +84,71 @@ export interface Task {
   notes?: string;
 }
 
-export interface CalEvent {
-  id: ID;
-  title: string;
-  start: ISODateTime;
-  end: ISODateTime;
-  lock: Lock;
-  certainty: Certainty;
-  area?: AreaKind;
-  source: Source;
-  externalId?: string;
-  location?: string;
-  /** For `unknown-time` events: the day it happens on. */
-  day?: ISODate;
-  /**
-   * For flexible events (gym, weekly review): where the system may move it.
-   * If absent, a flexible event can move anywhere within its own day.
-   */
-  window?: { earliest: ISODateTime; latest: ISODateTime };
-  /** Optional: a short, skippable version (e.g. 15 min weekly review). */
-  shortVersionMinutes?: number;
-  notes?: string;
+/** One line of the day Duet planned: a task (optionally with a time block) or a fixed event. */
+export interface DayPlanItem {
+  kind: "task" | "event";
+  taskId?: ID;
+  /** Title for events (shifts, classes, appointments) — tasks use their own title. */
+  title?: string;
+  start?: ISODateTime;
+  end?: ISODateTime;
+  /** Locked events (shifts, exams, appointments) show under "Must do". */
+  locked?: boolean;
+  /** One line: why this is on today's list. */
+  why?: string;
 }
 
-/** A planned work session for a task (lives on the "Life – Plan" calendar). */
-export interface Block {
-  id: ID;
-  taskId: ID;
-  start: ISODateTime;
-  end: ISODateTime;
+/** Duet's plan for one day, written with `set_today_plan`. */
+export interface DayPlan {
+  date: ISODate;
+  items: DayPlanItem[];
+  /** Short brief, e.g. "Busy shift day — just the quiz and the Afterpay bill". */
+  note?: string;
+  mode?: "normal" | "low-energy" | "sick" | "busy" | "free";
+  updatedAt: ISODateTime;
 }
 
-export interface Preferences {
+/** What Life (and Duet) know about how you like to work. Editable in the app and by Duet. */
+export interface Profile {
   timezone: string;
   /** Local "HH:mm" */
   dayStart: string;
   dayEnd: string;
   quietStart: string;
   quietEnd: string;
-  /** Fraction of free time the planner may fill (rest is slack). */
+  /** Fraction of free time Duet should plan (rest is slack). */
   capacityRatio: number;
-  minBlockMinutes: number;
-  maxBlockMinutes: number;
-  /** Max minutes of a single task per day (spreads work out). */
-  maxTaskMinutesPerDay: number;
-  /** Plan to finish this many hours before a deadline. */
-  deadlineBufferHours: number;
-  /** Extra buffer reserved around `maybe` events. */
-  maybeBufferMinutes: number;
-  /** Capacity reserved on the day of an `unknown-time` event. */
-  unknownTimeReserveMinutes: number;
-  /** Focus weights keyed by area or project id: 0 = neutral, 1 = strong boost, -0.5 = de-emphasise. */
-  focus: Record<string, number>;
-  /** Learned ratio actual/estimate by area (1 = estimates are accurate). */
-  estimateFactor: Partial<Record<AreaKind, number>>;
-  /** When are you sharpest. */
-  energyByHour: { morning: Energy; afternoon: Energy; evening: Energy };
+  bestFocus: "morning" | "afternoon" | "evening";
   /** How check-ins sound: gentle (default), direct, or quiet (no check-ins, just the lists). */
-  checkinStyle?: "gentle" | "direct" | "quiet";
-  /** Which kinds of email Life should act on (all on by default). */
-  emailImportance?: { payments: boolean; calendar: boolean; personal: boolean; uni: boolean; asks: boolean };
+  checkinStyle: "gentle" | "direct" | "quiet";
+  /** Which kinds of email Duet should act on. */
+  emailImportance: { payments: boolean; calendar: boolean; personal: boolean; uni: boolean; asks: boolean };
+  /** Free text: anything Duet should know about you (work, units, routines, people). */
+  about: string;
+  /** Your Discord user ID and names, for the Tamarin inbox. */
+  discord?: { userId: string; names: string[]; channels: string[] };
 }
 
-export const defaultPreferences: Preferences = {
+export const defaultProfile: Profile = {
   timezone: "Australia/Melbourne",
   dayStart: "08:00",
   dayEnd: "22:00",
   quietStart: "22:30",
   quietEnd: "07:30",
   capacityRatio: 0.65,
-  minBlockMinutes: 25,
-  maxBlockMinutes: 90,
-  maxTaskMinutesPerDay: 180,
-  deadlineBufferHours: 12,
-  maybeBufferMinutes: 30,
-  unknownTimeReserveMinutes: 120,
-  focus: {},
-  estimateFactor: {},
-  energyByHour: { morning: "high", afternoon: "medium", evening: "low" },
+  bestFocus: "morning",
+  checkinStyle: "gentle",
+  emailImportance: { payments: true, calendar: true, personal: true, uni: true, asks: true },
+  about: "",
 };
 
-/** An ambiguity waiting on the user, batched into one "few things to confirm" card. */
+/** An ambiguity waiting on you ("What time is the BBQ?"), shown under "Up in the air". */
 export interface OpenQuestion {
   id: ID;
   question: string;
   /** Why it matters / what it affects. */
   context?: string;
-  /** When the answer starts to matter (ask before then). */
+  /** When the answer starts to matter. */
   relevantBy?: ISODateTime;
   options?: string[];
   relatedId?: ID;
@@ -200,35 +158,29 @@ export interface OpenQuestion {
   createdAt: ISODateTime;
 }
 
-/** Any raw input from any connector. */
-export interface Signal {
+/** A message for Duet to look at (e.g. a team Discord message forwarded by Tamarin). */
+export interface InboxItem {
   id: ID;
   source: Source;
-  receivedAt: ISODateTime;
-  title: string;
-  body?: string;
+  from: string;
+  text: string;
+  channel?: string;
   url?: string;
-  externalId?: string;
-  status: "new" | "triaged" | "ignored" | "needs-review";
-  summary?: string;
+  at: ISODateTime;
+  /** Mentions you / replies to you. */
+  aboutMe: boolean;
+  status: "new" | "handled";
+  /** What Duet did with it. */
+  outcome?: string;
 }
 
-export type EntityType =
-  | "task"
-  | "project"
-  | "goal"
-  | "event"
-  | "question"
-  | "signal"
-  | "checkin"
-  | "preferences"
-  | "daymode";
+export type EntityType = "task" | "project" | "question" | "inbox" | "dayplan" | "profile";
 
 /** Every mutation is a Change so it can be reviewed and undone. */
 export interface Change {
   id: ID;
   at: ISODateTime;
-  actor: "you" | "assistant" | "system" | "connector";
+  actor: "you" | "duet" | "system";
   entityType: EntityType;
   entityId: ID;
   op: "create" | "update" | "delete";
@@ -237,16 +189,6 @@ export interface Change {
   reason?: string;
   /** proposed = waiting in Review; applied = live; reverted = undone. */
   status: "proposed" | "applied" | "rejected" | "reverted";
-  /** Groups changes made together (one re-flow, one chat turn). */
+  /** Groups changes made together (one Duet tool call, one app action). */
   batchId?: ID;
-}
-
-export interface CheckIn {
-  id: ID;
-  blockId?: ID;
-  taskId?: ID;
-  askedAt: ISODateTime;
-  response?: "on-it" | "doing-other" | "snooze" | "done" | "partial" | "ignored";
-  respondedAt?: ISODateTime;
-  note?: string;
 }

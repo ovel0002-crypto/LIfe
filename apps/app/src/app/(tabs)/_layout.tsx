@@ -3,7 +3,7 @@ import { Tabs } from "expo-router/js-tabs";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "../../lib/theme";
 import { useApi } from "../../lib/hooks";
-import type { Change } from "../../lib/types";
+import type { InboxItem } from "../../lib/types";
 
 type IconName = React.ComponentProps<typeof Ionicons>["name"];
 const icon = (name: IconName) =>
@@ -14,7 +14,8 @@ const icon = (name: IconName) =>
 export default function TabsLayout() {
   const t = useTheme();
   const insets = useSafeAreaInsets();
-  const { data: proposed } = useApi<Change[]>("/api/changes?status=proposed", { refreshMs: 120_000 });
+  const { data: inbox } = useApi<InboxItem[]>("/api/inbox", { refreshMs: 120_000 });
+  const unread = (inbox ?? []).filter((i) => i.status === "new").length;
   return (
     <Tabs
       screenOptions={{
@@ -27,11 +28,10 @@ export default function TabsLayout() {
       }}
     >
       <Tabs.Screen name="index" options={{ title: "Today", tabBarIcon: icon("checkmark-done-circle-outline") }} />
-      <Tabs.Screen name="week" options={{ title: "Week", tabBarIcon: icon("calendar-outline") }} />
       <Tabs.Screen name="projects" options={{ title: "Projects", tabBarIcon: icon("layers-outline") }} />
       <Tabs.Screen
         name="inbox"
-        options={{ title: "Inbox", tabBarIcon: icon("file-tray-outline"), tabBarBadge: proposed?.length ? proposed.length : undefined }}
+        options={{ title: "Inbox", tabBarIcon: icon("file-tray-outline"), tabBarBadge: unread || undefined }}
       />
       <Tabs.Screen name="settings" options={{ title: "Settings", tabBarIcon: icon("settings-outline") }} />
     </Tabs>

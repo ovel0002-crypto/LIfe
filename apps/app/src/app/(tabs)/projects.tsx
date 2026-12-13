@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { ActionSheet, Button, Card, Chip, Empty, ProgressBar, Screen, SectionHeader, Title, type SheetAction } from "../../components/ui";
 import { patch, post } from "../../lib/api";
+import { askDuet } from "../../lib/duet";
 import { fmtDay, fmtMins } from "../../lib/format";
 import { act, useApi } from "../../lib/hooks";
 import { areaColor, radius, space, useTheme } from "../../lib/theme";
@@ -47,7 +48,7 @@ export default function ProjectsScreen() {
 
   const projectActions = (p: Project): SheetAction[] => [
     ...(p.stages ?? []).map((s) => ({ label: `Stage: ${s}`, icon: "flag-outline" as const, onPress: () => act(() => patch(`/api/projects/${p.id}`, { stage: s })) })),
-    { label: "Plan next steps with Life", icon: "sparkles-outline", onPress: () => act(() => post("/api/chat", { message: `Look at my project "${p.title}" [${p.id}] (stage: ${p.stage ?? "unknown"}). Propose and add the next 3 concrete steps as tasks in this project.` })) },
+    { label: "Ask Duet for next steps", icon: "sparkles-outline", onPress: () => askDuet(`Look at my Life project "${p.title}" (stage: ${p.stage ?? "unknown"}) and add the next 2–3 concrete steps as tasks.`) },
     p.status === "paused"
       ? { label: "Resume project", icon: "play-outline", onPress: () => act(() => patch(`/api/projects/${p.id}`, { status: "active" })) }
       : { label: "Pause project", icon: "pause-outline", onPress: () => act(() => patch(`/api/projects/${p.id}`, { status: "paused" })) },

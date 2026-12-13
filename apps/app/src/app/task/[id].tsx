@@ -6,15 +6,14 @@ import { patch, post } from "../../lib/api";
 import { fmtDay, fmtMins, fmtTime } from "../../lib/format";
 import { act, useApi } from "../../lib/hooks";
 import { areaColor, sourceLabel, space, useTheme } from "../../lib/theme";
-import type { Block, Project, Task } from "../../lib/types";
+import { askDuet } from "../../lib/duet";
+import type { Project, Task } from "../../lib/types";
 
 interface Detail {
   task: Task;
   project: Project | null;
   steps: Task[];
   parent: Task | null;
-  blocks: Block[];
-  why: string | null;
 }
 
 /** Everything about one task: why it's planned, its steps, notes and where it came from. */
@@ -24,7 +23,7 @@ export default function TaskDetail() {
   const { data, error } = useApi<Detail>(id ? `/api/tasks/${id}` : null);
   if (error && !data) return <Screen><Empty icon="alert-circle-outline" text="Couldn't load this task." /></Screen>;
   if (!data) return <Screen><Empty icon="hourglass-outline" text="Loading…" /></Screen>;
-  const { task, project, steps, parent, blocks, why } = data;
+  const { task, project, steps, parent } = data;
   const color = areaColor[task.area] ?? t.accent;
   const remaining = task.remainingMinutes ?? Math.round(task.estimateMinutes * (1 - (task.progress ?? 0)));
   const noteLines = (task.notes ?? "").split("\n").filter((l) => l.trim() && !/^\[[a-z]+:[^\]]+\]$/i.test(l.trim()));
@@ -48,7 +47,6 @@ export default function TaskDetail() {
         <Tag label={sourceLabel[task.source] ?? task.source} />
         <Tag label={task.status} />
       </View>
-      {why ? <Text style={{ color: t.sub, marginTop: space.md }}>{why}</Text> : null}
 
       <Card style={{ marginTop: space.lg, gap: 8 }}>
         {task.due ? <Row icon="flag-outline" text={`Due ${fmtDay(task.due)} ${fmtTime(task.due)}`} /> : null}
@@ -62,17 +60,6 @@ export default function TaskDetail() {
           </Pressable>
         ) : null}
       </Card>
-
-      {blocks.length ? (
-        <>
-          <SectionHeader title="Planned" count={blocks.length} />
-          {blocks.slice(0, 6).map((b) => (
-            <Text key={b.id} style={{ color: t.text, paddingVertical: 4 }}>
-              {fmtDay(b.start)} · {fmtTime(b.start)}–{fmtTime(b.end)}
-            </Text>
-          ))}
-        </>
-      ) : null}
 
       {steps.length ? (
         <>
@@ -103,7 +90,7 @@ export default function TaskDetail() {
       {task.status !== "done" ? (
         <View style={{ flexDirection: "row", gap: 8, marginTop: space.xl, flexWrap: "wrap" }}>
           <Button label="Done" icon="checkmark" onPress={() => act(() => post(`/api/tasks/${task.id}/done`)).then(() => router.back())} />
-          {!steps.length ? <Button label="Break it down" kind="secondary" onPress={() => act(() => post(`/api/tasks/${task.id}/breakdown`, {}))} /> : null}
+          {!steps.length ? <Button label="Ask Duet to break it down" kind="secondary" onPress={() => askDuet(`Break down "${task.title}" into smaller steps in Life.`)} /> : null}
           <Button label="Not today" kind="ghost" onPress={() => act(() => post(`/api/tasks/${task.id}/defer`, { until: "tomorrow" })).then(() => router.back())} />
           <Button label="Drop" kind="danger" onPress={() => act(() => patch(`/api/tasks/${task.id}`, { status: "dropped" })).then(() => router.back())} />
         </View>

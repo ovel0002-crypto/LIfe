@@ -1,14 +1,13 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import type { TriageAgent } from "../agent/triage";
+import { newId, type InboxItem } from "@life/core";
 import type { Store } from "../store";
-import { isRelevant, type DiscordConfig } from "./discord";
 
 /**
- * Team Discord via Tamarin (monashautomation/discordbot) instead of a second bot.
- * An admin adds an Outgoing Webhook in Tamarin's dashboard pointing at
- * https://LIFE_DOMAIN/api/hooks/tamarin with a shared secret, for the action-item channels.
- * Tamarin signs each POST with `X-Signature: sha256=<hex HMAC of body>` and `X-Webhook-Event`.
+ * Team Discord via Tamarin (monashautomation/discordbot). An admin adds an Outgoing Webhook in
+ * Tamarin's dashboard pointing at https://LIFE_DOMAIN/api/hooks/tamarin with a shared secret.
+ * Tamarin signs each POST with `X-Signature: sha256=<hex HMAC of body>`.
+ * Relevant messages land in Life's inbox; Duet reads them with get_inbox and turns asks into tasks.
  */
 export interface TamarinMessage {
   event: string;
@@ -19,10 +18,8 @@ export interface TamarinMessage {
   content: string;
   timestamp?: string;
   jump_url?: string;
-  // Present once the proposed Tamarin PR is merged:
+  // Present once the proposed Tamarin change is merged:
   mentions?: string[];
-  role_mentions?: string[];
-  mention_everyone?: boolean;
   reference_author_id?: string | null;
   channel_name?: string;
 }
@@ -31,67 +28,53 @@ export function verifySignature(rawBody: string, header: string | undefined, sec
   if (!secret || !header?.startsWith("sha256=")) return false;
   const expected = createHmac("sha256", secret).update(rawBody).digest("hex");
   const got = header.slice(7);
-  if (got.length !== expected.length) return false;
+  if (got.length !== expected.length || !/^[0-9a-f]+$/i.test(got)) return false;
   return timingSafeEqual(Buffer.from(got, "hex"), Buffer.from(expected, "hex"));
 }
 
-/** Is this message about the user? Uses the structured mentions when Tamarin sends them, else the text. */
-export function relevantToMe(m: TamarinMessage, cfg: Pick<DiscordConfig, "myUserId" | "myNames">): boolean {
-  if (m.author.id === cfg.myUserId) return /\b(i('|’)ll|i will|i can|on it|will do)\b/i.test(m.content); // your own promises
-  const mentionsMe =
-    Boolean(m.mentions?.includes(cfg.myUserId)) ||
-    m.reference_author_id === cfg.myUserId ||
-    m.content.includes(`<@${cfg.myUserId}>`) ||
-    m.content.includes(`<@!${cfg.myUserId}>`);
-  return isRelevant(m.content, mentionsMe, { channels: [], myUserId: cfg.myUserId, myNames: cfg.myNames, digestMinutes: 30 });
+const TEAM_ASK = /\b(can you|could you|would you|pls|please|todo|to-do|action item|assigned|by (mon|tue|wed|thu|fri|sat|sun|tomorrow|tonight|next week)|deadline|due|who can|we need)\b/i;
+
+/** Is this message about the user? Structured mentions when Tamarin sends them, else the text. */
+export function relevance(m: TamarinMessage, me: { userId: string; names: string[] }): { keep: boolean; aboutMe: boolean } {
+  if (m.author.id === me.userId) {
+    // The user's own promises ("I'll do the CAD by Friday") are worth tracking.
+    const promise = /\b(i('|’)ll|i will|i can|on it|will do)\b/i.test(m.content);
+    return { keep: promise, aboutMe: promise };
+  }
+  const mentioned =
+    Boolean(m.mentions?.includes(me.userId)) ||
+    m.reference_author_id === me.userId ||
+    m.content.includes(`<@${me.userId}>`) ||
+    m.content.includes(`<@!${me.userId}>`);
+  const named = me.names.some((n) => n && new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(m.content));
+  if (mentioned || named) return { keep: true, aboutMe: true };
+  return { keep: TEAM_ASK.test(m.content) && /\b(everyone|team|all|we need|who can)\b/i.test(m.content), aboutMe: false };
 }
 
-export class TamarinInbox {
-  private buffers = new Map<string, { lines: string[]; url?: string }>();
-  constructor(
-    private store: Store,
-    private triage: TriageAgent,
-  ) {}
-
-  async accept(m: TamarinMessage): Promise<"kept" | "ignored"> {
-    const cfg = await this.store.getKv<DiscordConfig>("discord");
-    if (!cfg?.myUserId) return "ignored";
-    if (!["message", "message_edit"].includes(m.event)) return "ignored";
-    if (cfg.channels.length && !cfg.channels.includes(m.channel_id)) return "ignored";
-    if (!relevantToMe(m, cfg)) return "ignored";
-    const who = m.author.display_name ?? m.author.username;
-    const text = m.content.replace(new RegExp(`<@!?${cfg.myUserId}>`, "g"), "@me");
-    const b = this.buffers.get(m.channel_id) ?? { lines: [] };
-    b.lines.push(`${m.timestamp ? `(${m.timestamp}) ` : ""}${who}${m.author.id === cfg.myUserId ? " (me)" : ""}: ${text}${m.event === "message_edit" ? " [edited]" : ""}`);
-    b.url = m.jump_url ?? b.url;
-    this.buffers.set(m.channel_id, b);
-    await this.store.setKv("tamarin:lastSeen", new Date().toISOString());
-    return "kept";
-  }
-
-  /** Called every 30 min by the jobs loop: one triage call per channel with activity. */
-  async flush() {
-    const cfg = await this.store.getKv<DiscordConfig>("discord");
-    for (const [channel, b] of this.buffers) {
-      this.buffers.delete(channel);
-      if (!b.lines.length) continue;
-      await this.triage.process({
-        source: "discord",
-        title: `Team Discord (Tamarin) channel ${channel}`,
-        body: b.lines.join("\n"),
-        url: b.url,
-        hint: `Messages from the user's engineering team Discord, forwarded by the team bot. "@me" is the user${cfg?.myNames?.length ? ` (${cfg.myNames.join(" / ")})` : ""}. Only create tasks for things asked of the user or that the user agreed to do; use status waiting for things others will do for the user.`,
-      });
-    }
-  }
-
-  pending() {
-    return [...this.buffers.values()].reduce((n, b) => n + b.lines.length, 0);
-  }
+export async function acceptTamarin(store: Store, m: TamarinMessage): Promise<"kept" | "ignored"> {
+  const me = (await store.profile()).discord;
+  if (!me?.userId) return "ignored";
+  if (!["message", "message_edit"].includes(m.event)) return "ignored";
+  if (me.channels.length && !me.channels.includes(m.channel_id)) return "ignored";
+  const r = relevance(m, me);
+  if (!r.keep) return "ignored";
+  const item: InboxItem = {
+    id: newId("inb_"),
+    source: "discord",
+    from: m.author.id === me.userId ? `${m.author.display_name ?? m.author.username} (you)` : m.author.display_name ?? m.author.username,
+    text: m.content.replace(new RegExp(`<@!?${me.userId}>`, "g"), "@you") + (m.event === "message_edit" ? " [edited]" : ""),
+    channel: m.channel_name ?? m.channel_id,
+    url: m.jump_url,
+    at: m.timestamp ?? new Date().toISOString(),
+    aboutMe: r.aboutMe,
+    status: "new",
+  };
+  await store.create("inbox", item, { actor: "system", reason: "From team Discord" });
+  return "kept";
 }
 
 /** Registers POST /api/hooks/tamarin with its own raw-body JSON parser (needed for the HMAC). */
-export async function registerTamarin(app: FastifyInstance, inbox: TamarinInbox, secret: () => string | undefined) {
+export async function registerTamarin(app: FastifyInstance, store: Store, secret: () => string | undefined) {
   await app.register(async (sub) => {
     sub.addContentTypeParser("application/json", { parseAs: "string" }, (req, body, done) => {
       (req as { rawBody?: string }).rawBody = body as string;
@@ -106,8 +89,7 @@ export async function registerTamarin(app: FastifyInstance, inbox: TamarinInbox,
       if (!key) return reply.code(503).send({ error: "TAMARIN_WEBHOOK_SECRET not set" });
       const raw = (req as { rawBody?: string }).rawBody ?? "";
       if (!verifySignature(raw, req.headers["x-signature"] as string | undefined, key)) return reply.code(401).send({ error: "bad signature" });
-      const result = await inbox.accept(req.body as TamarinMessage);
-      return { ok: true, result };
+      return { ok: true, result: await acceptTamarin(store, req.body as TamarinMessage) };
     });
   });
 }

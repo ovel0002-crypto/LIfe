@@ -55,18 +55,16 @@ export const areaColor: Record<string, string> = {
 
 export const sourceLabel: Record<string, string> = {
   you: "You",
-  chat: "Chat",
+  duet: "Duet",
   moodle: "Moodle",
-  timetable: "Timetable",
   gmail: "Gmail",
   "uni-gmail": "Uni mail",
   gcal: "Calendar",
   notion: "Notion",
   discord: "Discord",
+  instagram: "Instagram",
+  humanforce: "Roster",
   screenshot: "Screenshot",
-  telegram: "Telegram",
-  claude: "Claude",
-  browser: "Auto-pull",
   system: "Life",
 };
 

@@ -7,3 +7,4 @@ web-build
 data/
 .DS_Store
 coverage
+duet/dist

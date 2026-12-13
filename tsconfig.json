@@ -4,7 +4,6 @@
     "packages/*/src",
     "packages/*/test",
     "apps/server/src",
-    "apps/server/test",
-    "apps/server/scripts"
+    "apps/server/test"
   ]
 }

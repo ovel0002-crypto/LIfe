@@ -41,8 +41,7 @@ export function TaskItem({
         padding: space.md + 2,
         borderRadius: radius.md,
         borderWidth: 1,
-        borderColor: item.tentative ? t.warnSoft : t.line,
-        borderStyle: item.tentative ? "dashed" : "solid",
+        borderColor: t.line,
       })}
     >
       {isTask ? (

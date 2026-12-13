@@ -1,34 +1,28 @@
-import { and, desc, eq, gte, inArray } from "drizzle-orm";
+import { and, desc, eq, gte } from "drizzle-orm";
 import {
-  defaultPreferences,
+  defaultProfile,
   inverseOf,
   makeChange,
-  newId,
-  type CalEvent,
   type Change,
-  type CheckIn,
-  type DayMode,
+  type DayPlan,
   type EntityType,
-  type Goal,
   type ID,
+  type InboxItem,
   type OpenQuestion,
-  type Preferences,
+  type Profile,
   type Project,
-  type Signal,
   type Task,
 } from "@life/core";
 import type { DB } from "./db";
-import { changes, chatMessages, entities, kv, usage } from "./db/schema";
+import { changes, entities, kv } from "./db/schema";
 
 type EntityMap = {
   task: Task;
   project: Project;
-  goal: Goal;
-  event: CalEvent;
   question: OpenQuestion;
-  signal: Signal;
-  checkin: CheckIn;
-  memory: { id: ID; subject: string; kind: string; text: string; type: string; at: string };
+  inbox: InboxItem;
+  /** id = the local date, e.g. 2026-11-24 */
+  dayplan: DayPlan & { id: string };
 };
 export type StoredType = keyof EntityMap;
 
@@ -41,13 +35,13 @@ export interface Actor {
 }
 
 /**
- * All reads/writes go through here. Every write produces a Change so anything can be reviewed
- * or undone ("undo that").
+ * All reads/writes go through here. Every write produces a Change so anything Duet or you do
+ * can be reviewed or undone ("undo that").
  */
 export class Store {
   constructor(readonly db: DB) {}
 
-  // ---------- generic entities ----------
+  // ---------- entities ----------
   async list<T extends StoredType>(type: T): Promise<EntityMap[T][]> {
     const rows = await this.db.select().from(entities).where(eq(entities.type, type));
     return rows.map((r) => r.data as EntityMap[T]);
@@ -57,19 +51,20 @@ export class Store {
     const rows = await this.db
       .select()
       .from(entities)
-      .where(and(eq(entities.type, type), eq(entities.id, id)));
+      .where(and(eq(entities.type, type), eq(entities.id, `${type}:${id}`)));
     return rows[0]?.data as EntityMap[T] | undefined;
   }
 
   private async rawPut(type: string, id: ID, data: unknown) {
+    const key = `${type}:${id}`;
     await this.db
       .insert(entities)
-      .values({ id, type, data, updatedAt: new Date() })
+      .values({ id: key, type, data, updatedAt: new Date() })
       .onConflictDoUpdate({ target: entities.id, set: { data, updatedAt: new Date() } });
   }
 
-  private async rawDelete(id: ID) {
-    await this.db.delete(entities).where(eq(entities.id, id));
+  private async rawDelete(type: string, id: ID) {
+    await this.db.delete(entities).where(eq(entities.id, `${type}:${id}`));
   }
 
   private async recordChange(c: Change) {
@@ -92,10 +87,21 @@ export class Store {
     return c;
   }
 
+  /** Create or replace (used for day plans: one per date). */
+  async upsert<T extends StoredType>(type: T, data: EntityMap[T], who: Actor): Promise<Change> {
+    const before = await this.get(type, data.id);
+    if (!before) return this.create(type, data, who);
+    const c = makeChange({ actor: who.actor, entityType: type as EntityType, entityId: data.id, op: "update", before, after: data, reason: who.reason, batchId: who.batchId });
+    await this.rawPut(type, data.id, data);
+    await this.recordChange(c);
+    return c;
+  }
+
   async update<T extends StoredType>(type: T, id: ID, patch: Partial<EntityMap[T]>, who: Actor): Promise<Change | undefined> {
     const before = await this.get(type, id);
     if (!before) return undefined;
-    const after = { ...before, ...patch, id } as EntityMap[T];
+    // `null` in a patch clears the field.
+    const after = Object.fromEntries(Object.entries({ ...before, ...patch, id }).filter(([, v]) => v !== null && v !== undefined)) as unknown as EntityMap[T];
     const c = makeChange({
       actor: who.actor,
       entityType: type as EntityType,
@@ -115,22 +121,13 @@ export class Store {
   async remove(type: StoredType, id: ID, who: Actor): Promise<Change | undefined> {
     const before = await this.get(type, id);
     if (!before) return undefined;
-    const c = makeChange({
-      actor: who.actor,
-      entityType: type as EntityType,
-      entityId: id,
-      op: "delete",
-      before,
-      reason: who.reason,
-      batchId: who.batchId,
-      status: who.propose ? "proposed" : "applied",
-    });
-    if (!who.propose) await this.rawDelete(id);
+    const c = makeChange({ actor: who.actor, entityType: type as EntityType, entityId: id, op: "delete", before, reason: who.reason, batchId: who.batchId });
+    await this.rawDelete(type, id);
     await this.recordChange(c);
     return c;
   }
 
-  // ---------- changes: review & undo ----------
+  // ---------- changes: history & undo ----------
   async listChanges(opts: { status?: Change["status"]; limit?: number; since?: Date } = {}): Promise<Change[]> {
     const conds = [];
     if (opts.status) conds.push(eq(changes.status, opts.status));
@@ -150,45 +147,16 @@ export class Store {
   }
 
   private async setChangeStatus(c: Change, status: Change["status"]) {
-    const next = { ...c, status };
-    await this.db.update(changes).set({ status, data: next }).where(eq(changes.id, c.id));
+    await this.db.update(changes).set({ status, data: { ...c, status } }).where(eq(changes.id, c.id));
   }
 
   private async applyRaw(op: Change["op"], type: string, id: ID, after: unknown) {
-    if (op === "delete") await this.rawDelete(id);
+    if (type === "profile") {
+      await this.setKv("profile", after);
+      return;
+    }
+    if (op === "delete") await this.rawDelete(type, id);
     else await this.rawPut(type, id, after);
-  }
-
-  /** Accept a proposed change from the Review queue. */
-  async accept(id: ID): Promise<Change | undefined> {
-    const c = await this.getChange(id);
-    if (!c || c.status !== "proposed") return undefined;
-    await this.applyRaw(c.op, c.entityType, c.entityId, c.after);
-    await this.setChangeStatus(c, "applied");
-    const sender = c.batchId ? await this.getKv<string>(`batchSender:${c.batchId}`) : undefined;
-    if (sender) {
-      const stats = (await this.getKv<Record<string, { rejected: number; accepted: number }>>("senderStats")) ?? {};
-      (stats[sender] ??= { rejected: 0, accepted: 0 }).accepted++;
-      await this.setKv("senderStats", stats);
-    }
-    return { ...c, status: "applied" };
-  }
-
-  async reject(id: ID): Promise<void> {
-    const c = await this.getChange(id);
-    if (!c || c.status !== "proposed") return;
-    await this.setChangeStatus(c, "rejected");
-    // Learn: after 2 rejections and no accepts from the same email sender, stop reading them.
-    const sender = c.batchId ? await this.getKv<string>(`batchSender:${c.batchId}`) : undefined;
-    if (!sender) return;
-    const stats = (await this.getKv<Record<string, { rejected: number; accepted: number }>>("senderStats")) ?? {};
-    const st = (stats[sender] ??= { rejected: 0, accepted: 0 });
-    st.rejected++;
-    await this.setKv("senderStats", stats);
-    if (st.rejected >= 2 && st.accepted === 0) {
-      const ignored = (await this.getKv<string[]>("ignoredSenders")) ?? [];
-      if (!ignored.includes(sender)) await this.setKv("ignoredSenders", [...ignored, sender]);
-    }
   }
 
   /** Undo an applied change by applying its inverse. */
@@ -201,7 +169,7 @@ export class Store {
     return true;
   }
 
-  /** Undo a whole batch (one chat turn / one re-flow), newest first. */
+  /** Undo a whole batch (one Duet tool call or one app action), newest first. */
   async revertBatch(batchId: ID): Promise<number> {
     const rows = await this.db.select().from(changes).where(eq(changes.batchId, batchId)).orderBy(desc(changes.at));
     let n = 0;
@@ -209,16 +177,48 @@ export class Store {
     return n;
   }
 
-  async acceptBatch(batchId: ID): Promise<number> {
-    const rows = await this.db
-      .select()
-      .from(changes)
-      .where(and(eq(changes.batchId, batchId), eq(changes.status, "proposed")));
-    for (const r of rows) await this.accept(r.id);
-    return rows.length;
+  /**
+   * Duet's last "turn": its most recent changes, grouped while they were made within `gapMs` of
+   * each other (one agent turn makes several tool calls in quick succession). Used for "undo that".
+   */
+  async lastTurn(actor: Change["actor"], gapMs = 90_000): Promise<{ batchIds: string[]; reasons: string[] }> {
+    const recent = (await this.listChanges({ status: "applied", limit: 200 })).filter((c) => c.actor === actor && c.batchId);
+    const batchIds: string[] = [];
+    const reasons: string[] = [];
+    let prev: number | undefined;
+    for (const c of recent) {
+      const t = Date.parse(c.at);
+      if (prev !== undefined && prev - t > gapMs) break;
+      if (!batchIds.includes(c.batchId!)) {
+        batchIds.push(c.batchId!);
+        if (c.reason) reasons.push(c.reason);
+      }
+      prev = t;
+    }
+    return { batchIds, reasons };
   }
 
-  // ---------- key/value: preferences, day modes, plan cache, cursors ----------
+  /** Most recent batch made by an actor. */
+  async lastBatch(actor: Change["actor"]): Promise<{ batchId: string; reason?: string } | undefined> {
+    const recent = await this.listChanges({ status: "applied", limit: 50 });
+    const c = recent.find((x) => x.actor === actor && x.batchId);
+    return c ? { batchId: c.batchId!, reason: c.reason } : undefined;
+  }
+
+  async accept(id: ID): Promise<Change | undefined> {
+    const c = await this.getChange(id);
+    if (!c || c.status !== "proposed") return undefined;
+    await this.applyRaw(c.op, c.entityType, c.entityId, c.after);
+    await this.setChangeStatus(c, "applied");
+    return { ...c, status: "applied" };
+  }
+
+  async reject(id: ID): Promise<void> {
+    const c = await this.getChange(id);
+    if (c?.status === "proposed") await this.setChangeStatus(c, "rejected");
+  }
+
+  // ---------- key/value ----------
   async getKv<T>(key: string): Promise<T | undefined> {
     const rows = await this.db.select().from(kv).where(eq(kv.key, key));
     return rows[0]?.value as T | undefined;
@@ -231,79 +231,19 @@ export class Store {
       .onConflictDoUpdate({ target: kv.key, set: { value: value as object, updatedAt: new Date() } });
   }
 
-  async prefs(): Promise<Preferences> {
-    const p = await this.getKv<Partial<Preferences>>("prefs");
-    return { ...defaultPreferences, ...p, focus: { ...(p?.focus ?? {}) }, estimateFactor: { ...(p?.estimateFactor ?? {}) } };
+  // ---------- profile ----------
+  async profile(): Promise<Profile> {
+    const p = await this.getKv<Partial<Profile>>("profile");
+    return { ...defaultProfile, ...p, emailImportance: { ...defaultProfile.emailImportance, ...(p?.emailImportance ?? {}) } };
   }
 
-  async setPrefs(patch: Partial<Preferences>, who: Actor) {
-    const before = await this.prefs();
-    const after = { ...before, ...patch };
-    await this.setKv("prefs", after);
+  async setProfile(patch: Partial<Profile>, who: Actor): Promise<Profile> {
+    const before = await this.profile();
+    const after = { ...before, ...patch, emailImportance: { ...before.emailImportance, ...(patch.emailImportance ?? {}) } };
+    await this.setKv("profile", after);
     await this.recordChange(
-      makeChange({ actor: who.actor, entityType: "preferences", entityId: "prefs", op: "update", before, after, reason: who.reason, batchId: who.batchId }),
+      makeChange({ actor: who.actor, entityType: "profile", entityId: "profile", op: "update", before, after, reason: who.reason, batchId: who.batchId }),
     );
     return after;
-  }
-
-  async dayModes(): Promise<Record<string, DayMode>> {
-    return (await this.getKv<Record<string, DayMode>>("dayModes")) ?? {};
-  }
-
-  async setDayMode(date: string, mode: DayMode, who: Actor) {
-    const before = await this.dayModes();
-    const after = { ...before, [date]: mode };
-    if (mode === "normal") delete after[date];
-    await this.setKv("dayModes", after);
-    await this.recordChange(
-      makeChange({ actor: who.actor, entityType: "daymode", entityId: date, op: "update", before: before[date] ?? "normal", after: mode, reason: who.reason, batchId: who.batchId }),
-    );
-  }
-
-  // ---------- usage & spend cap ----------
-  async recordUsage(u: { purpose: string; model: string; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd: number }) {
-    await this.db.insert(usage).values({
-      id: newId("use_"),
-      purpose: u.purpose,
-      model: u.model,
-      inputTokens: u.input,
-      outputTokens: u.output,
-      cacheReadTokens: u.cacheRead,
-      cacheWriteTokens: u.cacheWrite,
-      costUsd: u.costUsd,
-    });
-  }
-
-  async spendSince(since: Date): Promise<{ total: number; byPurpose: Record<string, number>; calls: number }> {
-    const rows = await this.db.select().from(usage).where(gte(usage.at, since));
-    const byPurpose: Record<string, number> = {};
-    let total = 0;
-    for (const r of rows) {
-      total += r.costUsd;
-      byPurpose[r.purpose] = (byPurpose[r.purpose] ?? 0) + r.costUsd;
-    }
-    return { total, byPurpose, calls: rows.length };
-  }
-
-  // ---------- chat history ----------
-  async addChat(role: "user" | "assistant", text: string, batchId?: string) {
-    const id = newId("msg_");
-    await this.db.insert(chatMessages).values({ id, role, text, batchId: batchId ?? null });
-    return id;
-  }
-
-  async recentChat(limit = 20) {
-    const rows = await this.db.select().from(chatMessages).orderBy(desc(chatMessages.at)).limit(limit);
-    return rows.reverse();
-  }
-
-  async lastChatBatch(): Promise<string | undefined> {
-    const rows = await this.db.select().from(chatMessages).where(eq(chatMessages.role, "assistant")).orderBy(desc(chatMessages.at)).limit(10);
-    return rows.find((r) => r.batchId)?.batchId ?? undefined;
-  }
-
-  async listByIds(ids: ID[]) {
-    if (!ids.length) return [];
-    return this.db.select().from(entities).where(inArray(entities.id, ids));
   }
 }

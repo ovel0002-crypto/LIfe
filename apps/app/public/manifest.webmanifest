@@ -15,7 +15,6 @@
   ],
   "shortcuts": [
     { "name": "Today", "url": "/" },
-    { "name": "Weekly admin hour", "url": "/review" },
     { "name": "Inbox", "url": "/inbox" }
   ]
 }
