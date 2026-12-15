@@ -7,9 +7,16 @@ through any of them.
 server's `.env`, and Claude's connector "Request headers" field.
 
 ## 1. Deploy Life (≈20 min, needed so Duet can reach it)
-- [ ] Get a small **Melbourne VPS**. BinaryLane, 1–2 GB, is plenty now: no AI or browser runs on it. Get a domain or subdomain too, and point its DNS A record at the VPS.
-- [ ] Copy `.env.example` to `infra/.env`. Fill in `LIFE_DOMAIN`, `LIFE_PUBLIC_URL`, and a long random `LIFE_API_TOKEN`.
-- [ ] Run `cd infra && docker compose up -d --build`. Check that `https://<your domain>` opens.
+- [ ] Buy a **BinaryLane** VPS (binarylane.com.au): location **Melbourne**, **1 vCPU / 1 GB** (about A$4/month; resize to 2 GB later if needed), **Ubuntu 24.04**, and add your SSH key. Alternatives: Vultr Melbourne at US$5/month, or Oracle Cloud Always Free (A$0, but often out of capacity).
+- [ ] Get a domain or subdomain, and point a DNS **A record** at the VPS IP.
+- [ ] SSH in and install Docker plus a 1 GB swapfile:
+  ```bash
+  curl -fsSL https://get.docker.com | sh
+  fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  git clone https://github.com/ovel0002-crypto/LIfe.git && cd LIfe
+  ```
+- [ ] Copy `.env.example` to `infra/.env`. Fill in `LIFE_DOMAIN`, `LIFE_PUBLIC_URL`, and a long random `LIFE_API_TOKEN` (`openssl rand -hex 32`).
+- [ ] Run `cd infra && docker compose up -d --build`. Check that `https://<your domain>` opens. Caddy gets the certificate by itself, so ports 80 and 443 must be open.
 
 ## 2. Phone (2 min)
 - [ ] In Safari, open your Life address, then **Share → Add to Home Screen**. Open Life from the home screen and paste the token in Settings → Server.
